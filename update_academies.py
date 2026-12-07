@@ -2,6 +2,7 @@
 GitHub Actions 가 매주 실행합니다.
 인증키는 환경변수로만 받습니다: NEIS_KEY(나이스), KAKAO_REST_KEY(카카오 REST API 키, 주소→좌표 변환용)."""
 import json, os, re, sys, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 NEIS_KEY = os.environ.get("NEIS_KEY", "").strip()
@@ -9,6 +10,7 @@ KAKAO_KEY = os.environ.get("KAKAO_REST_KEY", "").strip()
 URL = "https://open.neis.go.kr/hub/acaInsTiInfo"
 OUT, CACHE = "data.json", "geocache.json"
 MAX_GEOCODE = 30000  # 한 번 실행에 새로 좌표를 찾는 최대 주소 수 (카카오 하루 한도 안쪽)
+TIME_BUDGET = 25 * 60  # 좌표 찾기에 쓸 최대 시간(초). 넘으면 찾은 데까지 저장하고 끝냄
 
 GUS = ["중구", "서구", "동구", "영도구", "부산진구", "동래구", "남구", "북구", "해운대구",
        "사하구", "금정구", "강서구", "연제구", "수영구", "사상구", "기장군"]
@@ -135,24 +137,44 @@ def main():
     if os.path.exists(CACHE):
         with open(CACHE, encoding="utf-8") as f:
             cache = json.load(f)
-    new = 0
-    for it in items:
-        addr = re.sub(r"\s*\(.*?\)\s*$", "", it["a"]).strip()
-        if addr and addr not in cache and KAKAO_KEY and new < MAX_GEOCODE:
+
+    def save_cache():
+        with open(CACHE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    clean = lambda a: re.sub(r"\s*\(.*?\)\s*$", "", a).strip()
+    todo = sorted({clean(it["a"]) for it in items if clean(it["a"]) and clean(it["a"]) not in cache})[:MAX_GEOCODE]
+    print("좌표를 새로 찾을 주소: %d곳" % len(todo))
+    new, fail, start = 0, 0, time.time()
+    if todo and KAKAO_KEY:
+        def job(addr):
             try:
-                cache[addr] = geocode(addr)
-            except Exception as e:  # 한 건 실패는 다음 실행 때 다시 시도
-                print("좌표 실패:", addr, e)
-                continue
-            new += 1
-            time.sleep(0.05)
-        pos = cache.get(addr)
+                return addr, geocode(addr), None
+            except Exception as e:
+                return addr, None, e
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for addr, pos, err in ex.map(job, todo):
+                if err is not None:  # 실패한 주소는 저장하지 않고 다음 실행 때 다시 시도
+                    fail += 1
+                    if fail <= 5:
+                        print("좌표 실패:", addr, err)
+                    continue
+                cache[addr] = pos
+                new += 1
+                if new % 500 == 0:
+                    save_cache()
+                    print("  좌표 %d곳 완료 (%.0f초)" % (new, time.time() - start))
+                if time.time() - start > TIME_BUDGET:
+                    print("시간이 다 돼서 여기까지 저장합니다. 나머지는 다음 실행 때 이어서 찾습니다.")
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+    print("새로 찾은 좌표: %d곳, 실패 %d곳" % (new, fail))
+    save_cache()
+    for it in items:
+        pos = cache.get(clean(it["a"]))
         if pos:
             it["y"], it["x"] = pos
         it["c"] = ", ".join(it["c"])
-    print("새로 찾은 좌표: %d곳" % new)
-    with open(CACHE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
     items.sort(key=lambda x: (x["g"], x["n"]))
     old = None
